@@ -8,6 +8,14 @@ use std::collections::HashMap;
 /// Devices and playback ownership reported by the existing Connect connection.
 #[derive(Clone, Debug, Default)]
 pub struct ConnectDevices {
+    /// Authoritative player state, when supplied by Spotify.
+    pub player_state: Option<crate::protocol::player::PlayerState>,
+    /// Dealer connection that produced this roster.
+    pub connection_generation: u64,
+    /// Changes whenever ownership changes, including away and back.
+    pub ownership_generation: u64,
+    /// Server ordering watermark.
+    pub changed_timestamp_ms: i64,
     /// The server's active device, including one hidden from a device picker.
     pub active_device_id: String,
     /// Whether the active device is playing rather than paused or stopped.
@@ -17,6 +25,31 @@ pub struct ConnectDevices {
 }
 
 impl ConnectDevices {
+    pub(crate) fn from_cluster_at(
+        cluster: &Cluster,
+        local: &DeviceInfo,
+        connection: u64,
+        previous: Option<&Self>,
+    ) -> Option<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static OWNERSHIP: AtomicU64 = AtomicU64::new(1);
+        if let Some(previous) = previous {
+            if previous.connection_generation == connection
+                && cluster.changed_timestamp_ms > 0
+                && cluster.changed_timestamp_ms < previous.changed_timestamp_ms
+            {
+                return None;
+            }
+        }
+        let mut roster = Self::from_cluster(cluster, local);
+        roster.connection_generation = connection;
+        roster.ownership_generation = previous
+            .filter(|p| p.active_device_id == roster.active_device_id && p.connection_generation == connection)
+            .map(|p| p.ownership_generation)
+            .unwrap_or_else(|| OWNERSHIP.fetch_add(1, Ordering::Relaxed));
+        Some(roster)
+    }
+
     pub(crate) fn from_cluster(cluster: &Cluster, local: &DeviceInfo) -> Self {
         let mut devices = cluster.device.clone();
         // A registered local device must remain selectable even if omitted from a cluster map.
@@ -26,9 +59,12 @@ impl ConnectDevices {
                 .or_insert_with(|| local.clone());
         }
         Self {
+            player_state: cluster.player_state.as_ref().cloned(),
+            changed_timestamp_ms: cluster.changed_timestamp_ms,
             active_device_id: cluster.active_device_id.clone(),
             is_playing: cluster.player_state.is_playing && !cluster.player_state.is_paused,
             devices,
+            ..Default::default()
         }
     }
 
@@ -214,5 +250,28 @@ mod tests {
         let devices = ConnectDevices::from_cluster(&cluster, &local);
         assert!(devices.devices.contains_key("local"));
         assert_eq!(devices.active_device_id, "remote");
+    }
+
+    #[test]
+    fn remote_snapshots_order_updates_and_version_ownership_not_every_position_tick() {
+        let local = DeviceInfo { device_id: "local".into(), ..Default::default() };
+        let mut cluster = Cluster { active_device_id: "remote".into(), changed_timestamp_ms: 100, ..Default::default() };
+        let first = ConnectDevices::from_cluster_at(&cluster, &local, 7, None).unwrap();
+        cluster.changed_timestamp_ms = 101;
+        let tick = ConnectDevices::from_cluster_at(&cluster, &local, 7, Some(&first)).unwrap();
+        assert_eq!(first.ownership_generation, tick.ownership_generation);
+        cluster.changed_timestamp_ms = 99;
+        assert!(ConnectDevices::from_cluster_at(&cluster, &local, 7, Some(&tick)).is_none());
+        cluster.changed_timestamp_ms = 102;
+        cluster.active_device_id = "local".into();
+        let away = ConnectDevices::from_cluster_at(&cluster, &local, 7, Some(&tick)).unwrap();
+        cluster.active_device_id = "remote".into();
+        let back = ConnectDevices::from_cluster_at(&cluster, &local, 7, Some(&away)).unwrap();
+        assert_ne!(first.ownership_generation, back.ownership_generation);
+        let reconnected = ConnectDevices::from_cluster_at(&cluster, &local, 8, Some(&back)).unwrap();
+        assert_ne!(back.ownership_generation, reconnected.ownership_generation);
+        assert_eq!(reconnected.connection_generation, 8);
+        let after_unknown = ConnectDevices::from_cluster_at(&cluster, &local, 8, None).unwrap();
+        assert_ne!(reconnected.ownership_generation, after_unknown.ownership_generation);
     }
 }

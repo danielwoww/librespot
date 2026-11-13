@@ -226,6 +226,15 @@ impl HttpClient {
         Ok(response.into_body().collect().await?.to_bytes())
     }
 
+    /// Single attempt, including HTTP 429. Target-bound mutations must not be replayed.
+    pub async fn request_body_once(&self, req: Request<Bytes>) -> Result<Bytes, Error> {
+        let response = self.request_fut(req)?.await?;
+        if !response.status().is_success() {
+            return Err(HttpClientError::StatusCode(response.status()).into());
+        }
+        Ok(response.into_body().collect().await?.to_bytes())
+    }
+
     pub fn request_stream(&self, req: Request<Bytes>) -> Result<IntoStream<ResponseFuture>, Error> {
         Ok(self.request_fut(req)?.into_stream())
     }

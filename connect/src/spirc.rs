@@ -710,6 +710,16 @@ impl Spirc {
             .current(self.session.dealer().connection_generation())
     }
 
+    /// Nonblocking freshness check used immediately before a remote mutation.
+    pub fn current_connect_devices(&self) -> Result<ConnectDevices, Error> {
+        if self.session.is_invalid() || self.device_roster.has_changed().is_err() {
+            return Err(Error::unavailable("Connect task stopped"));
+        }
+        self.device_roster.borrow().as_ref()
+            .ok_or_else(|| Error::unavailable("Connect device state is unknown"))?
+            .current(self.session.dealer().connection_generation())
+    }
+
     /// Explicit, paused-state-preserving transfer checked against the current roster.
     /// The guard binds queued and in-flight requests to the caller's runtime/account.
     pub async fn transfer_to(
@@ -1516,10 +1526,19 @@ impl SpircTask {
         }
     }
 
-    fn record_remote_playback(&self, cluster: Option<&Cluster>) {
+    fn record_remote_playback(&self, cluster: Option<&Cluster>) -> bool {
+        let previous = self.device_roster.borrow().as_ref().and_then(|s| s.devices.clone());
+        let devices = match cluster {
+            Some(cluster) => match ConnectDevices::from_cluster_at(cluster, self.connect_state.device_info(),
+                self.connection_generation, previous.as_ref()) {
+                Some(roster) => Some(roster),
+                None => return false,
+            },
+            None => None,
+        };
         self.device_roster.send_replace(Some(DeviceSnapshot {
             connection_generation: self.connection_generation,
-            devices: cluster.map(|cluster| ConnectDevices::from_cluster(cluster, self.connect_state.device_info())),
+            devices,
         }));
         self.remote_playback.send_replace(Some(RemotePlaybackSnapshot {
             connection_generation: self.connection_generation,
@@ -1527,6 +1546,7 @@ impl SpircTask {
                 RemotePlaybackState::from_cluster(cluster, self.session.device_id())
             }),
         }));
+        true
     }
 
     async fn handle_cluster_update(
@@ -1542,7 +1562,7 @@ impl SpircTask {
         );
 
         if let Some(cluster) = cluster_update.cluster.take() {
-            self.record_remote_playback(Some(&cluster));
+            if !self.record_remote_playback(Some(&cluster)) { return Ok(()); }
             let became_inactive = self.connect_state.is_active()
                 && cluster.active_device_id != self.session.device_id();
             if became_inactive {
