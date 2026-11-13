@@ -9,11 +9,13 @@ use librespot_playback as playback;
 use librespot_protocol as protocol;
 
 mod context_resolver;
+mod devices;
 mod model;
 mod shuffle_vec;
 mod spirc;
 mod state;
 
 pub use model::*;
+pub use devices::ConnectDevices;
 pub use spirc::*;
 pub use state::*;

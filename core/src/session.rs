@@ -99,6 +99,8 @@ struct SessionData {
 
 struct SessionInternal {
     config: SessionConfig,
+    // Local instance identity, distinct from Spotify's mutable playback/Jam session ID.
+    instance_id: String,
     data: RwLock<SessionData>,
 
     http_client: HttpClient,
@@ -149,6 +151,7 @@ impl Session {
 
         Self(Arc::new(SessionInternal {
             config,
+            instance_id: session_data.session_id.clone(),
             data: RwLock::new(session_data),
             http_client,
             tx_connection: OnceLock::new(),
@@ -187,6 +190,7 @@ impl Session {
 
         Self(Arc::new(SessionInternal {
             config,
+            instance_id: session_data.session_id.clone(),
             data: RwLock::new(session_data),
             http_client,
             tx_connection: OnceLock::new(),
@@ -442,6 +446,12 @@ impl Session {
             .expect(SESSION_DATA_POISON_MSG)
             .user_data
             .clone()
+    }
+
+    /// Immutable local identity shared by Session clones, replaced on a new login/session.
+    /// Unlike `session_id`, this does not change when Spotify moves playback or joins a Jam.
+    pub fn instance_id(&self) -> &str {
+        &self.0.instance_id
     }
 
     pub fn session_id(&self) -> String {

@@ -60,6 +60,7 @@ const NO_METRICS_AND_SALT: RequestOptions = RequestOptions {
     metrics: false,
     salt: false,
     base_url: None,
+    retry: true,
 };
 
 #[derive(Debug, Error)]
@@ -94,6 +95,7 @@ pub struct RequestOptions {
     metrics: bool,
     salt: bool,
     base_url: Option<&'static str>,
+    retry: bool,
 }
 
 impl Default for RequestOptions {
@@ -102,6 +104,7 @@ impl Default for RequestOptions {
             metrics: true,
             salt: true,
             base_url: None,
+            retry: true,
         }
     }
 }
@@ -521,6 +524,10 @@ impl SpClient {
 
             if last_response.is_ok() {
                 return last_response;
+            }
+            // A transfer may have committed even when its HTTP response was lost.
+            if !options.retry {
+                break;
             }
 
             // Break before the reconnection logic below, so that the current access point
@@ -947,15 +954,23 @@ impl SpClient {
         transfer_request: Option<&TransferRequest>,
     ) -> SpClientResult {
         let body = transfer_request.map(serde_json::to_string).transpose()?;
+        let headers = body.as_ref().map(|_| {
+            let mut headers = HeaderMap::new();
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            headers
+        });
 
         let endpoint =
             format!("/connect-state/v1/connect/transfer/from/{from_device_id}/to/{to_device_id}");
         self.request_with_options(
             &Method::POST,
             &endpoint,
-            None,
+            headers,
             body.as_deref().map(str::as_bytes),
-            &NO_METRICS_AND_SALT,
+            &RequestOptions {
+                retry: false,
+                ..NO_METRICS_AND_SALT
+            },
         )
         .await
     }

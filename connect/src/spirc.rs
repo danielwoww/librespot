@@ -32,6 +32,7 @@ use crate::{
     },
 };
 use futures_util::{FutureExt, StreamExt};
+use crate::devices::{ConnectDevices, DeviceSnapshot, validate_device_id};
 use librespot_protocol::context_page::ContextPage;
 use protobuf::MessageField;
 use std::{
@@ -174,6 +175,14 @@ impl RemotePlaybackState {
 
 struct TransferGuard(Box<dyn FnOnce(RemotePlaybackState) -> bool + Send>);
 
+struct DeviceTransferGuard(Box<dyn Fn() -> bool + Send + Sync>);
+
+impl std::fmt::Debug for DeviceTransferGuard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceTransferGuard")
+    }
+}
+
 impl std::fmt::Debug for TransferGuard {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("TransferGuard")
@@ -194,6 +203,34 @@ async fn finish_guarded_transfer(
         transfer.await
     };
     let _ = reply.send(result);
+}
+
+async fn finish_device_transfer(
+    guard: impl Fn() -> bool,
+    mut reply: oneshot::Sender<Result<(), Error>>,
+    action: impl Future<Output = Result<(), Error>>,
+) {
+    if reply.is_closed() { return; }
+    if !guard() {
+        let _ = reply.send(Err(Error::unavailable("Connect runtime or session was replaced")));
+        return;
+    }
+    // In particular, never block the Connect command loop while a local takeover
+    // waits for that same loop to acknowledge Spotify's incoming transfer command.
+    tokio::select! {
+        biased;
+        _ = reply.closed() => {},
+        result = action => { let _ = reply.send(result); }
+    }
+}
+
+fn paused_transfer_request() -> TransferRequest {
+    TransferRequest {
+        transfer_options: crate::core::dealer::protocol::TransferOptions {
+            restore_paused: Some("restore".to_owned()),
+            ..Default::default()
+        },
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -223,6 +260,7 @@ struct SpircTask {
     connect_established: bool,
     connection_generation: u64,
     remote_playback: watch::Sender<Option<RemotePlaybackSnapshot>>,
+    device_roster: watch::Sender<Option<DeviceSnapshot>>,
 
     play_request_id: Option<u64>,
     play_status: SpircPlayStatus,
@@ -281,6 +319,11 @@ enum SpircCommand {
     SetVolume(u16),
     Activate,
     Transfer(Option<TransferRequest>),
+    TransferTo {
+        device_id: String,
+        guard: DeviceTransferGuard,
+        reply: oneshot::Sender<Result<(), Error>>,
+    },
     TransferIf {
         guard: TransferGuard,
         resume: Option<LoadRequest>,
@@ -313,6 +356,8 @@ const UPDATE_STATE_DELAY: Duration = Duration::from_millis(200);
 pub struct Spirc {
     commands: mpsc::UnboundedSender<SpircCommand>,
     remote_playback: watch::Receiver<Option<RemotePlaybackSnapshot>>,
+    device_roster: watch::Receiver<Option<DeviceSnapshot>>,
+    manual_transfer: tokio::sync::Mutex<()>,
     session: Session,
 
     // Added for Outify
@@ -397,6 +442,7 @@ impl Spirc {
 
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (remote_playback_tx, remote_playback_rx) = watch::channel(None);
+        let (device_roster_tx, device_roster_rx) = watch::channel(None);
 
         let player_events = player.get_player_event_channel();
 
@@ -412,6 +458,7 @@ impl Spirc {
             connect_established: false,
             connection_generation: 0,
             remote_playback: remote_playback_tx,
+            device_roster: device_roster_tx,
 
             play_request_id: None,
             play_status: SpircPlayStatus::Stopped,
@@ -445,6 +492,8 @@ impl Spirc {
         let spirc = Spirc {
             commands: cmd_tx,
             remote_playback: remote_playback_rx,
+            device_roster: device_roster_rx,
+            manual_transfer: tokio::sync::Mutex::new(()),
             session: task.session.clone(),
             events: events_tx,
             runtime_event_tx,
@@ -644,6 +693,36 @@ impl Spirc {
         Ok(snapshot.map_or(RemotePlaybackState::Unknown, |snapshot| {
             snapshot.state_at(self.session.dealer().connection_generation())
         }))
+    }
+
+    /// Session owning this controller; no additional Connect controller is created.
+    pub fn session(&self) -> &Session { &self.session }
+
+    /// Reads the roster maintained by the existing initial PUT and Dealer cluster updates.
+    /// Does not activate this device or send an HTTP request.
+    pub async fn connect_devices(&self) -> Result<ConnectDevices, Error> {
+        let mut state = self.device_roster.clone();
+        state.has_changed().map_err(|_| Error::unavailable("Connect task stopped"))?;
+        let snapshot = state.wait_for(Option::is_some).await
+            .map_err(|_| Error::unavailable("Connect task stopped"))?;
+        if self.session.is_invalid() { return Err(Error::unavailable("Connect session stopped")); }
+        snapshot.as_ref().ok_or_else(|| Error::unavailable("Connect device state is unknown"))?
+            .current(self.session.dealer().connection_generation())
+    }
+
+    /// Explicit, paused-state-preserving transfer checked against the current roster.
+    /// The guard binds queued and in-flight requests to the caller's runtime/account.
+    pub async fn transfer_to(
+        &self,
+        device_id: String,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Result<(), Error> {
+        validate_device_id(&device_id)?;
+        let _pending = self.manual_transfer.try_lock()
+            .map_err(|_| Error::failed_precondition("A Connect transfer is already in progress"))?;
+        let (reply, result) = oneshot::channel();
+        self.commands.send(SpircCommand::TransferTo { device_id, guard: DeviceTransferGuard(Box::new(guard)), reply })?;
+        result.await.map_err(|_| Error::unavailable("Connect task stopped"))?
     }
 
     /// Checks the latest Connect state inside the command loop before taking
@@ -850,6 +929,7 @@ impl SpircTask {
         }
 
         self.remote_playback.send_replace(None);
+        self.device_roster.send_replace(None);
         if !self.shutdown && self.connect_state.is_active() {
             warn!("unexpected shutdown");
             if let Err(why) = self.handle_disconnect().await {
@@ -957,9 +1037,77 @@ impl SpircTask {
         dur.as_millis() as i64 + 1000 * self.session.time_delta()
     }
 
+    async fn latest_device_roster(&mut self) -> Result<ConnectDevices, Error> {
+        while let Some(update) = self.connect_state_update.next().now_or_never() {
+            match update {
+                Some(Ok(update)) => self.handle_cluster_update(update).await?,
+                _ => {
+                    self.record_remote_playback(None);
+                    return Err(Error::unavailable("Connect device updates stopped"));
+                }
+            }
+        }
+        self.device_roster.borrow().as_ref()
+            .ok_or_else(|| Error::unavailable("Connect devices are not ready"))?
+            .current(self.session.dealer().connection_generation())
+    }
+
+    async fn handle_device_transfer(
+        &mut self,
+        target: String,
+        guard: DeviceTransferGuard,
+        reply: oneshot::Sender<Result<(), Error>>,
+    ) {
+        if reply.is_closed() { return; }
+        let prepared = async {
+            if !(guard.0)() || self.session.is_invalid() {
+                return Err(Error::unavailable("Connect runtime or session was replaced"));
+            }
+            let local = self.session.device_id().to_owned();
+            let roster = self.latest_device_roster().await?;
+            let Some(mut source) = roster.transfer_source(&local, &target)? else { return Ok(None); };
+            if source == local && target != local && self.connect_state.is_active() {
+                // Publish position/queue before handing playback on. This does not Activate.
+                self.notify().await?;
+                let roster = self.latest_device_roster().await?;
+                let Some(current) = roster.transfer_source(&local, &target)? else { return Ok(None); };
+                source = current;
+            }
+            let generation = self.session.dealer().connection_generation()
+                .ok_or_else(|| Error::unavailable("Connect is disconnected"))?;
+            Ok(Some((source, generation)))
+        }.await;
+        let (source, generation) = match prepared {
+            Ok(Some(plan)) => plan,
+            Ok(None) => { let _ = reply.send(Ok(())); return; }
+            Err(error) => { let _ = reply.send(Err(error)); return; }
+        };
+        let session = self.session.clone();
+        self.session.spawn(async move {
+            let checked_session = session.clone();
+            finish_device_transfer(
+                move || (guard.0)() && !checked_session.is_invalid()
+                    && checked_session.dealer().connection_generation() == Some(generation),
+                reply,
+                async {
+                    let request = paused_transfer_request();
+                    session.spclient().transfer(&source, &target, Some(&request)).await?;
+                    if session.is_invalid() || session.dealer().connection_generation() != Some(generation) {
+                        return Err(Error::unavailable("Connect connection changed during transfer"));
+                    }
+                    Ok(())
+                },
+            ).await;
+        });
+    }
+
     async fn handle_command(&mut self, cmd: SpircCommand) -> Result<(), Error> {
         trace!("Received SpircCommand::{cmd:?}");
         match cmd {
+            SpircCommand::TransferTo { device_id, guard, reply } => {
+                self.handle_device_transfer(device_id, guard, reply).await;
+                return Ok(());
+            }
             SpircCommand::TransferIf {
                 guard,
                 resume,
@@ -1260,6 +1408,7 @@ impl SpircTask {
     async fn handle_connection_id_update(&mut self, connection_id: String) -> Result<(), Error> {
         trace!("Received connection ID update: {connection_id:?}");
         self.remote_playback.send_replace(None);
+        self.device_roster.send_replace(None);
         self.connection_generation = self.session.dealer().connection_generation().unwrap_or(0);
         // The initial response below is authoritative for the new connection;
         // don't later restamp buffered updates from the previous socket as fresh.
@@ -1368,6 +1517,10 @@ impl SpircTask {
     }
 
     fn record_remote_playback(&self, cluster: Option<&Cluster>) {
+        self.device_roster.send_replace(Some(DeviceSnapshot {
+            connection_generation: self.connection_generation,
+            devices: cluster.map(|cluster| ConnectDevices::from_cluster(cluster, self.connect_state.device_info())),
+        }));
         self.remote_playback.send_replace(Some(RemotePlaybackSnapshot {
             connection_generation: self.connection_generation,
             state: cluster.map_or(RemotePlaybackState::Unknown, |cluster| {
@@ -2412,5 +2565,54 @@ impl SpircTask {
 impl Drop for SpircTask {
     fn drop(&mut self) {
         debug!("drop Spirc[{}]", self.spirc_id);
+    }
+}
+
+#[cfg(test)]
+mod device_transfer_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn explicit_transfer_requests_restore_paused_playback() {
+        let request = serde_json::to_value(paused_transfer_request()).unwrap();
+        assert_eq!(request["transfer_options"]["restore_paused"], "restore");
+    }
+
+    #[tokio::test]
+    async fn cancelled_or_superseded_requests_never_poll_a_transfer_action() {
+        let polled = AtomicBool::new(false);
+        let (reply, receiver) = oneshot::channel();
+        drop(receiver);
+        finish_device_transfer(|| true, reply, async { polled.store(true, Ordering::SeqCst); Ok(()) }).await;
+        assert!(!polled.load(Ordering::SeqCst));
+        let (reply, receiver) = oneshot::channel();
+        finish_device_transfer(|| false, reply, async { polled.store(true, Ordering::SeqCst); Ok(()) }).await;
+        assert!(receiver.await.unwrap().is_err());
+        assert!(!polled.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn a_transfer_waits_for_its_response_without_blocking_the_command_loop() {
+        let (reply, receiver) = oneshot::channel();
+        let (complete, completed) = oneshot::channel();
+        let task = tokio::spawn(finish_device_transfer(|| true, reply, async { completed.await.unwrap(); Ok(()) }));
+        // This stands in for handling Spotify's inbound transfer command and acknowledging it.
+        complete.send(()).unwrap();
+        assert!(receiver.await.unwrap().is_ok());
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn losing_the_caller_cancels_an_in_flight_transfer_without_retrying() {
+        let (reply, receiver) = oneshot::channel();
+        let (started, ready) = oneshot::channel();
+        let task = tokio::spawn(finish_device_transfer(|| true, reply, async {
+            let _ = started.send(());
+            std::future::pending::<Result<(), Error>>().await
+        }));
+        ready.await.unwrap();
+        drop(receiver);
+        task.await.unwrap();
     }
 }
