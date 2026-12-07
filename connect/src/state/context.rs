@@ -281,7 +281,7 @@ impl ConnectState {
             .into_iter()
             .flat_map(|page| {
                 if !page.tracks.is_empty() {
-                    self.fill_context_from_page(page).ok()?;
+                    self.fill_context_from_page(page, ty).ok()?;
                     None
                 } else if matches!(page.page_url, Some(ref url) if !url.is_empty()) {
                     Some(page_url_to_uri(
@@ -502,19 +502,111 @@ impl ConnectState {
         Ok(track)
     }
 
-    pub fn fill_context_from_page(&mut self, page: ContextPage) -> Result<(), Error> {
-        let ctx_len = self.context.as_ref().map(|c| c.tracks.len());
-        let context = self.state_context_from_page(page, HashMap::new(), None, None, ctx_len, None);
+    /// Appends the tracks of `page` to the context of type `ty`.
+    ///
+    /// Autoplay pages have to go to the autoplay context: appended to the default context
+    /// they are never played, because fill-up has already moved on to the autoplay context,
+    /// so playback stops once the first autoplay page is used up.
+    pub fn fill_context_from_page(
+        &mut self,
+        page: ContextPage,
+        ty: ContextType,
+    ) -> Result<(), Error> {
+        let (ctx_len, provider) = match ty {
+            ContextType::Default => (self.context.as_ref().map(|c| c.tracks.len()), None),
+            // like `update_context`, autoplay tracks carry no context index
+            ContextType::Autoplay => (None, Some(Provider::Autoplay)),
+        };
+        let context =
+            self.state_context_from_page(page, HashMap::new(), None, None, ctx_len, provider);
 
-        let ctx = self
-            .context
-            .as_mut()
-            .ok_or(StateError::NoContext(ContextType::Default))?;
+        let ctx = self.get_context_mut(ty)?;
 
         for t in context.tracks {
             ctx.tracks.push(t)
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        core::{Session, SessionConfig},
+        protocol::{context::Context, context_page::ContextPage, context_track::ContextTrack},
+        state::ConnectConfig,
+    };
+
+    fn page(uris: &[&str]) -> ContextPage {
+        ContextPage {
+            tracks: uris
+                .iter()
+                .map(|uri| ContextTrack {
+                    uri: Some(format!("spotify:track:{uri:0>22}")),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn context(uri: &str, page: ContextPage) -> Context {
+        Context {
+            uri: Some(uri.into()),
+            pages: vec![page],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn appended_autoplay_page_is_played_after_the_first_autoplay_page() {
+        let session = Session::new(SessionConfig::default(), None);
+        let mut state = ConnectState::new(ConnectConfig::default(), &session);
+
+        let album = context("spotify:album:appended-autoplay-test", page(&["t0", "t1"]));
+        state.update_context(album, ContextType::Default).unwrap();
+        state.set_current_track(0).unwrap();
+        state.reset_playback_to_position(Some(0)).unwrap();
+
+        let autoplay = context("spotify:station:album:test", page(&["a0", "a1"]));
+        state
+            .update_context(autoplay, ContextType::Autoplay)
+            .unwrap();
+        state.fill_up_next_tracks().unwrap();
+
+        // the next autoplay page, as requested when the next tracks run low
+        state
+            .fill_context_from_page(page(&["a2", "a3"]), ContextType::Autoplay)
+            .unwrap();
+
+        assert_eq!(
+            state
+                .get_context(ContextType::Default)
+                .unwrap()
+                .tracks
+                .len(),
+            2
+        );
+        assert_eq!(
+            state
+                .get_context(ContextType::Autoplay)
+                .unwrap()
+                .tracks
+                .len(),
+            4
+        );
+
+        let mut played = Vec::new();
+        while state.next_track().unwrap().is_some() {
+            played.push(state.current_track(|t| t.uri.clone()));
+        }
+
+        let expected: Vec<String> = ["t1", "a0", "a1", "a2", "a3"]
+            .iter()
+            .map(|uri| format!("spotify:track:{uri:0>22}"))
+            .collect();
+        assert_eq!(played, expected);
     }
 }
