@@ -92,6 +92,8 @@ pub struct ConnectConfig {
     pub volume_steps: u16,
     /// Emit `SetQueue` player events when the queue changes (default: false)
     pub emit_set_queue_events: bool,
+    /// Hides the device from device pickers; it still observes and sends commands (default: false)
+    pub hidden: bool,
 }
 
 impl Default for ConnectConfig {
@@ -104,6 +106,7 @@ impl Default for ConnectConfig {
             disable_volume: false,
             volume_steps: 64,
             emit_set_queue_events: false,
+            hidden: false,
         }
     }
 }
@@ -159,7 +162,7 @@ impl ConnectState {
                 needs_full_player_state: true,
                 is_observable: true,
                 is_controllable: true,
-                hidden: false,
+                hidden: cfg.hidden,
 
                 supports_gzip_pushes: true,
                 // todo: enable after logout handling is implemented, see spirc logout_request
