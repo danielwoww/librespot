@@ -1403,6 +1403,15 @@ impl SpircTask {
                 return Ok(());
             }
             PlayerEvent::Unavailable { track_id, .. } => {
+                if librespot_playback::player::audio_key_refused() {
+                    // Every track would fail the same way: stop instead of skipping
+                    // through the whole context.
+                    warn!("Spotify refused the audio key for <{track_id:?}>, pausing playback");
+                    if self.connect_state.current_track(|t| &t.uri) == &track_id.to_uri() {
+                        self.handle_pause();
+                    }
+                    return Ok(());
+                }
                 self.handle_unavailable(&track_id)?;
                 if self.connect_state.current_track(|t| &t.uri) == &track_id.to_uri() {
                     self.handle_next(None)?
