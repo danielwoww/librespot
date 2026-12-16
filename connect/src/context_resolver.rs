@@ -37,11 +37,11 @@ pub(super) struct ResolveContext {
 }
 
 impl ResolveContext {
-    fn append_context(uri: impl Into<String>) -> Self {
+    fn append_context(uri: impl Into<String>, update: ContextType) -> Self {
         Self {
             resolve: Resolve::Uri(uri.into()),
             fallback: None,
-            update: ContextType::Default,
+            update,
             action: ContextAction::Append,
         }
     }
@@ -257,7 +257,7 @@ impl ContextResolver {
 
         let remaining = match next.action {
             ContextAction::Append if context.pages.len() == 1 => state
-                .fill_context_from_page(context.pages.remove(0))
+                .fill_context_from_page(context.pages.remove(0), next.update)
                 .map(|_| None),
             ContextAction::Replace => {
                 let remaining = state.update_context(context, next.update);
@@ -276,7 +276,7 @@ impl ContextResolver {
         Ok(remaining.map(|remaining| {
             remaining
                 .into_iter()
-                .map(ResolveContext::append_context)
+                .map(|uri| ResolveContext::append_context(uri, next.update))
                 .collect::<Vec<_>>()
         }))
     }
