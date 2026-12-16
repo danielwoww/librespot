@@ -92,6 +92,9 @@ pub struct ConnectConfig {
     pub volume_steps: u16,
     /// Emit `SetQueue` player events when the queue changes (default: false)
     pub emit_set_queue_events: bool,
+    /// A live decoder is being rebound. The caller will restore it through
+    /// guarded playback instead of applying stale cluster transfer data.
+    pub retained_duration_ms: Option<u32>,
 }
 
 impl Default for ConnectConfig {
@@ -104,6 +107,7 @@ impl Default for ConnectConfig {
             disable_volume: false,
             volume_steps: 64,
             emit_set_queue_events: false,
+            retained_duration_ms: None,
         }
     }
 }

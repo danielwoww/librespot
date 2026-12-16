@@ -227,6 +227,7 @@ struct PlayerInternal {
     outgoing: Option<Outgoing>,
     fade_in: Option<Ramp>,
     adopting: Option<SpotifyUri>,
+    reconnecting: bool,
     prefetches: Prefetches,
 }
 
@@ -275,7 +276,7 @@ enum PlayerCommand {
     Pause,
     Stop,
     Seek(u32),
-    SetSession(Session),
+    SetSession(Session, bool),
     AddEventSender(mpsc::UnboundedSender<PlayerEvent>),
     SetSinkEventCallback(Option<SinkEventCallback>),
     EmitVolumeChangedEvent(u16),
@@ -707,6 +708,7 @@ impl Player {
                 outgoing: None,
                 fade_in: None,
                 adopting: None,
+                reconnecting: false,
                 prefetches: Arc::default(),
             };
 
@@ -781,7 +783,13 @@ impl Player {
     }
 
     pub fn set_session(&self, session: Session) {
-        self.command(PlayerCommand::SetSession(session));
+        self.command(PlayerCommand::SetSession(session, false));
+    }
+
+    /// Rebind a running decoder after connection loss. Only the first matching
+    /// playing load can adopt it. Ordinary loads and seeks keep their semantics.
+    pub fn reconnect_session(&self, session: Session) {
+        self.command(PlayerCommand::SetSession(session, true));
     }
 
     pub fn get_player_event_channel(&self) -> PlayerEventChannel {
@@ -2457,6 +2465,25 @@ impl PlayerInternal {
 
         self.send_event(PlayerEvent::PlayRequestIdChanged { play_request_id });
 
+        let reconnecting = std::mem::take(&mut self.reconnecting) && play;
+        if reconnecting && matches!(&self.state, PlayerState::EndOfTrack { track_id: active, .. } if active == &track_id) {
+            // The song ended while Connect was authenticating. Advance once
+            // under the new request ID instead of replaying the last seconds.
+            self.send_event(PlayerEvent::EndOfTrack { track_id, play_request_id });
+            return Ok(());
+        }
+        if reconnecting
+            && let PlayerState::Playing { track_id: active, suggested_to_preload_next_track, .. } = &mut self.state
+            && *active == track_id
+        {
+            // The decoder advanced while Connect authenticated. Do not rewind it
+            // to a sampled position, or flush the audio already at the speaker.
+            *suggested_to_preload_next_track = false;
+            info!("Reattached Connect to the running decoder");
+            self.adopt(track_id, play_request_id);
+            return Ok(());
+        }
+
         if !self.config.gapless && self.crossfade().is_zero() {
             self.ensure_sink_stopped(play);
         }
@@ -2842,7 +2869,14 @@ impl PlayerInternal {
 
             PlayerCommand::Stop => self.handle_player_stop(),
 
-            PlayerCommand::SetSession(session) => self.session = session,
+            PlayerCommand::SetSession(session, reconnecting) => {
+                self.session = session;
+                self.reconnecting = reconnecting;
+                if reconnecting {
+                    self.handle_command_prefetch(Vec::new());
+                    self.preload = PlayerPreload::None;
+                }
+            }
 
             PlayerCommand::AddEventSender(sender) => self.event_senders.push(sender),
 
@@ -3060,7 +3094,7 @@ impl fmt::Debug for PlayerCommand {
             PlayerCommand::Pause => f.debug_tuple("Pause").finish(),
             PlayerCommand::Stop => f.debug_tuple("Stop").finish(),
             PlayerCommand::Seek(position) => f.debug_tuple("Seek").field(&position).finish(),
-            PlayerCommand::SetSession(_) => f.debug_tuple("SetSession").finish(),
+            PlayerCommand::SetSession(..) => f.debug_tuple("SetSession").finish(),
             PlayerCommand::AddEventSender(_) => f.debug_tuple("AddEventSender").finish(),
             PlayerCommand::SetSinkEventCallback(_) => {
                 f.debug_tuple("SetSinkEventCallback").finish()

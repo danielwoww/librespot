@@ -281,6 +281,7 @@ struct SpircTask {
     context_resolver: ContextResolver,
 
     emit_set_queue_events: bool,
+    retained_duration_ms: Option<u32>,
 
     shutdown: bool,
     session: Session,
@@ -392,6 +393,7 @@ impl Spirc {
         debug!("new Spirc[{spirc_id}]");
 
         let emit_set_queue_events = config.emit_set_queue_events;
+        let retained_duration_ms = config.retained_duration_ms;
         let connect_state = ConnectState::new(config, &session);
 
         let connection_id_update = session
@@ -478,6 +480,7 @@ impl Spirc {
             context_resolver: ContextResolver::new(session.clone()),
 
             emit_set_queue_events,
+            retained_duration_ms,
 
             shutdown: false,
             session,
@@ -940,6 +943,12 @@ impl SpircTask {
 
         self.remote_playback.send_replace(None);
         self.device_roster.send_replace(None);
+        if self.session.is_invalid() && !self.shutdown {
+            // A replacement may already be registered under the same device ID.
+            // Never publish a stale pause or delete that new registration.
+            self.session.dealer().close().await;
+            return;
+        }
         if !self.shutdown && self.connect_state.is_active() {
             warn!("unexpected shutdown");
             if let Err(why) = self.handle_disconnect().await {
@@ -1451,6 +1460,11 @@ impl SpircTask {
         );
 
         self.connect_established = true;
+        if self.retained_duration_ms.is_some() {
+            // The old connection may have published a paused transfer on teardown.
+            // Still publish cluster ownership above so the caller can yield to a remote.
+            return Ok(());
+        }
 
         let same_session = cluster.player_state.session_id == self.session.session_id()
             || cluster.player_state.session_id.is_empty();
@@ -1866,8 +1880,10 @@ impl SpircTask {
 
         self.connect_state.became_inactive(&self.session).await?;
 
-        self.player
-            .emit_session_disconnected_event(self.session.connection_id(), self.session.username());
+        if !self.session.is_invalid() {
+            self.player
+                .emit_session_disconnected_event(self.session.connection_id(), self.session.username());
+        }
 
         Ok(())
     }
@@ -2531,6 +2547,10 @@ impl SpircTask {
 
         let current_uri = self.connect_state.current_track(|t| &t.uri);
         let id = SpotifyUri::from_uri(current_uri)?;
+        if let Some(duration) = self.retained_duration_ms.take() {
+            self.connect_state.update_duration(duration);
+        }
+        self.emit_set_queue_event();
         self.player.load(id, start_playing, position_ms);
 
         self.connect_state
