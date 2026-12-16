@@ -181,6 +181,15 @@ const LOAD_HANDLES_POISON_MSG: &str = "load handles mutex should not be poisoned
 
 pub type PlayerResult = Result<(), Error>;
 
+/// Set when Spotify refused the audio key of the last loaded track (account not
+/// allowed to decrypt via librespot). Cleared by the next successful key request.
+pub static AUDIO_KEY_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the last audio key request was refused by Spotify.
+pub fn audio_key_refused() -> bool {
+    AUDIO_KEY_REFUSED.load(std::sync::atomic::Ordering::Acquire)
+}
+
 pub struct Player {
     commands: Option<mpsc::UnboundedSender<PlayerCommand>>,
     thread_handle: Option<thread::JoinHandle<()>>,
@@ -1412,10 +1421,17 @@ impl PlayerTrackLoader {
             let key = match prefetched_key {
                 Some(key) => Some(key),
                 None => match self.session.audio_key().request(track_id, file_id).await {
-                    Ok(key) => Some(key),
+                    Ok(key) => {
+                        AUDIO_KEY_REFUSED.store(false, std::sync::atomic::Ordering::Release);
+                        Some(key)
+                    }
                     Err(e) => {
-                        warn!("Unable to load key, continuing without decryption: {e}");
-                        None
+                        // Spotify refuses AES audio keys for many accounts (librespot #1649).
+                        // Decoding the still encrypted file only produces garbage and makes
+                        // Spirc skip through the whole context, so fail the load instead.
+                        error!("Unable to load audio key, Spotify refused decryption: {e}");
+                        AUDIO_KEY_REFUSED.store(true, std::sync::atomic::Ordering::Release);
+                        return None;
                     }
                 },
             };
