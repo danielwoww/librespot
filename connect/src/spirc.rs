@@ -2227,6 +2227,28 @@ impl SpircTask {
         track_uris: Vec<SpotifyUri>,
         playing_track: Option<PlayingTrack>,
     ) -> Result<(), Error> {
+        let all_tracks: Vec<ProvidedTrack> = track_uris
+            .into_iter()
+            .map(|uri| ProvidedTrack {
+                uri: uri.to_uri(),
+                ..Default::default()
+            })
+            .collect();
+
+        // The queue editors (play next, queue sheet) pass the track that is already playing
+        // and only change what comes after it: replace the upcoming tracks and leave the
+        // player alone instead of re-seeking with a wall-clock position.
+        let current_uri = self.connect_state.current_track(|t| t.uri.clone());
+        if let Some(PlayingTrack::Uri(ref uri)) = playing_track {
+            if !current_uri.is_empty() && *uri == current_uri {
+                self.connect_state.clear_next_tracks();
+                self.connect_state.set_next_tracks(all_tracks);
+                self.connect_state.fill_up_next_tracks()?;
+                self.emit_set_queue_event();
+                return Ok(());
+            }
+        }
+
         let position_ms = match self.play_status {
             SpircPlayStatus::Playing {
                 nominal_start_time, ..
@@ -2241,14 +2263,6 @@ impl SpircTask {
             self.play_status,
             SpircPlayStatus::Playing { .. } | SpircPlayStatus::LoadingPlay { .. }
         );
-
-        let all_tracks: Vec<ProvidedTrack> = track_uris
-            .into_iter()
-            .map(|uri| ProvidedTrack {
-                uri: uri.to_uri(),
-                ..Default::default()
-            })
-            .collect();
 
         let (prev_tracks, next_tracks, target_index) = if let Some(playing_track) = playing_track {
             let idx = match playing_track {
