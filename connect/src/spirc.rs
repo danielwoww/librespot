@@ -1151,21 +1151,26 @@ impl SpircTask {
                     let _ = reply.send(Ok(false));
                     return Ok(());
                 }
+                if resume.is_none() && !self.connect_state.is_active() {
+                    let session = self.session.clone();
+                    self.session.spawn(finish_guarded_transfer(remote, guard, reply, async move {
+                        let device_id = session.device_id();
+                        session
+                            .spclient()
+                            .transfer(device_id, device_id, None)
+                            .await
+                            .map(|_| true)
+                    }));
+                    return Ok(());
+                }
                 finish_guarded_transfer(remote, guard, reply, async {
                     if let Some(request) = resume {
                         // Keep restoring the old queue in the guarded command: a
                         // separate Load could activate us after a declined transfer.
                         self.handle_activate();
                         self.handle_load(request, None, None).await.map(|()| true)
-                    } else if self.connect_state.is_active() {
-                        Ok(true)
                     } else {
-                        let device_id = self.session.device_id();
-                        self.session
-                            .spclient()
-                            .transfer(device_id, device_id, None)
-                            .await
-                            .map(|_| true)
+                        Ok(true)
                     }
                 })
                 .await;
@@ -1181,11 +1186,17 @@ impl SpircTask {
                 }
             }
             SpircCommand::Transfer(request) if !self.connect_state.is_active() => {
-                let device_id = self.session.device_id();
-                self.session
-                    .spclient()
-                    .transfer(device_id, device_id, request.as_ref())
-                    .await?;
+                let session = self.session.clone();
+                self.session.spawn(async move {
+                    let device_id = session.device_id();
+                    if let Err(e) = session
+                        .spclient()
+                        .transfer(device_id, device_id, request.as_ref())
+                        .await
+                    {
+                        warn!("could not transfer playback: {e}");
+                    }
+                });
                 return Ok(());
             }
             SpircCommand::Activate if !self.connect_state.is_active() => {
